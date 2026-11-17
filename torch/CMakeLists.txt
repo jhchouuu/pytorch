@@ -297,11 +297,6 @@ if(USE_NCCL AND NOT WIN32)
     list(APPEND TORCH_PYTHON_COMPILE_DEFINITIONS USE_NCCL)
 endif()
 
-if(USE_MORI)
-    # Registers the loader of the "MORI" symmetric memory backend.
-    list(APPEND TORCH_PYTHON_COMPILE_DEFINITIONS USE_MORI)
-endif()
-
 
 add_library(torch_python SHARED ${TORCH_PYTHON_SRCS})
 torch_compile_options(torch_python)  # see cmake/public/utils.cmake
