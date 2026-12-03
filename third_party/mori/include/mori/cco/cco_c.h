@@ -49,7 +49,8 @@
 // every rank of the comm in the same order, so issue them from one thread per
 // comm. The other entries are local. Each entry runs on the comm's HIP device and
 // restores the caller's current device before it returns. Entries make
-// synchronous HIP calls, so none may be called during stream capture.
+// synchronous HIP calls, so none may be called during stream capture. Their small
+// device uploads go to the null stream, except windowImportOnStream's.
 //
 // Lifetime. Release windows and dev comms before their comm; commDestroy releases
 // any that remain. Nothing may be released while GPU work that uses it is in
@@ -69,7 +70,7 @@ extern "C" {
 #endif
 
 #define MORI_CCO_ABI_MAJOR 1
-#define MORI_CCO_ABI_MINOR 0
+#define MORI_CCO_ABI_MINOR 1
 
 // SONAME of the library that implements this ABI major, and its entry symbol.
 #define MORI_CCO_LIBRARY_SONAME "libmori_cco.so.1"
@@ -99,8 +100,8 @@ typedef struct moriCcoUniqueId {
 // Leave the calling thread's CPU affinity alone. Without it commCreate pins the
 // thread to its GPU's NUMA-local cores, and threads it starts later inherit that.
 #define MORI_CCO_COMM_NO_CPU_AFFINITY ((uint64_t)1 << 0)
-// Intra-node (LSA) only: open no RDMA device and skip GPU-NIC topology. Peers
-// outside the caller's LSA team are unreachable (windowPeerPtr gives NULL).
+// Intra-node (LSA) only: never open the NICs, even when the ranks span LSA teams.
+// Peers outside the caller's LSA team are unreachable (windowPeerPtr gives NULL).
 // Required: ABI 1.0 has no RDMA, so commCreate refuses a config without it with
 // MORI_CCO_ERROR_NOT_SUPPORTED.
 #define MORI_CCO_COMM_LSA_ONLY ((uint64_t)1 << 1)
@@ -146,7 +147,9 @@ typedef struct moriCcoWindowInfo {
 typedef struct moriCcoDevCommRequirements {
   size_t size;          // sizeof(moriCcoDevCommRequirements_t)
   int lsaBarrierCount;  // LSA barriers (ccoLsaBarrierSession)
-  int sdmaQueueCount;   // SDMA queues per peer; 0 = default. Needs MORI_ENABLE_SDMA=1
+  // SDMA queues per peer; 0 = none. Needs MORI_ENABLE_SDMA=1. The comm's first dev
+  // comm that asks fixes the count; later ones get that count whatever they ask.
+  int sdmaQueueCount;
 } moriCcoDevCommRequirements_t;
 
 #define MORI_CCO_DEV_COMM_REQUIREMENTS_INIT {sizeof(moriCcoDevCommRequirements_t), 0, 0}
@@ -204,6 +207,14 @@ typedef struct moriCcoApi {
   int (*devCommDestroy)(moriCcoComm_t comm, void* devComm);
   // Layout handshake for device code built against cco.hpp, and what was created.
   int (*devCommGetInfo)(moriCcoComm_t comm, const void* devComm, moriCcoDevCommInfo_t* info);
+
+  // ---- ABI 1.1 ----
+
+  // windowImport whose device-side setup (a few small uploads) is issued on `stream`, a
+  // hipStream_t of the comm's device, and waited for there; NULL means the null stream.
+  // Lets a caller keep that work on its current stream.
+  int (*windowImportOnStream)(moriCcoComm_t comm, void* ptr, size_t bytes, uint64_t flags,
+                              void* stream, moriCcoWindow_t* window, moriCcoWindowInfo_t* info);
 } moriCcoApi_t;
 
 // Fills the first tableSize bytes of *table with the entries of ABI major

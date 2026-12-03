@@ -858,6 +858,23 @@ class MoriSymmetricMemoryAllocator : public SymmetricMemoryAllocator {
     return group;
   }
 
+  // Imports a window on `stream` when the runtime can (C ABI >= 1.1), so the
+  // first rendezvous stays on the caller's current stream.
+  static int window_import(
+      const moriCcoApi_t& api,
+      moriCcoComm_t comm,
+      void* ptr,
+      size_t bytes,
+      hipStream_t stream,
+      moriCcoWindow_t* window,
+      moriCcoWindowInfo_t* info) {
+    if (api.abiMinor >= 1 && api.windowImportOnStream != nullptr) {
+      return api.windowImportOnStream(
+          comm, ptr, bytes, 0, stream, window, info);
+    }
+    return api.windowImport(comm, ptr, bytes, 0, window, info);
+  }
+
   // Collective over the group: imports `block` and a new signal pad.
   std::shared_ptr<PeerAlloc> map_block(
       const std::shared_ptr<CommGroup>& group,
@@ -876,11 +893,12 @@ class MoriSymmetricMemoryAllocator : public SymmetricMemoryAllocator {
     moriCcoWindowInfo_t info{};
     info.size = sizeof(info);
     moriCcoWindow_t window = nullptr;
-    C10D_MORI_CHECK(api.windowImport(
+    C10D_MORI_CHECK(window_import(
+        api,
         group->comm,
         block.memory->memory.ptr,
         block.memory->memory.size,
-        0,
+        stream,
         &window,
         &info));
     block.memory->add_window(group, window);
@@ -904,11 +922,12 @@ class MoriSymmetricMemoryAllocator : public SymmetricMemoryAllocator {
     C10_HIP_CHECK(hipStreamSynchronize(stream));
     info = {};
     info.size = sizeof(info);
-    C10D_MORI_CHECK(api.windowImport(
+    C10D_MORI_CHECK(window_import(
+        api,
         group->comm,
         peer->pad.ptr,
         peer->pad.size,
-        0,
+        stream,
         &peer->pad_window,
         &info));
     peer->pad_device_window = info.deviceWindow;
