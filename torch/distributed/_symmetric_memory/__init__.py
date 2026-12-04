@@ -2563,16 +2563,26 @@ def is_nvshmem_available() -> bool:
     return _is_nvshmem_available()
 
 
-def set_backend(name: Literal["NVSHMEM", "CUDA", "NCCL"]) -> None:
+def set_backend(name: Literal["NVSHMEM", "CUDA", "NCCL", "MORI"]) -> None:
     r"""
     Set the backend for symmetric memory allocation. This is a global setting
     and affects all subsequent calls to
     :func:`torch.distributed._symmetric_memory.empty()`.  Note that the backend
     cannot be changed once a symmetric memory tensor has been allocated.
 
+    The initial backend can also be named with the ``TORCH_SYMMMEM``
+    environment variable. It may name a backend that another library registers
+    after ``import torch``. Until a backend with that name is registered,
+    :func:`get_backend` returns ``None`` (with a one-time warning) and
+    allocation raises an error.
+
+    ``"MORI"`` is available on ROCm builds with ``USE_MORI=1``. Its runtime
+    comes from the ``amd-mori`` package and is loaded when the backend is
+    first selected; without it, this raises an ``ImportError``.
+
     Args:
         name (str): the backend for symmetric memory allocation. Currently,
-            only `"NVSHMEM"`, `"CUDA"`, `"NCCL"` are supported.
+            only `"NVSHMEM"`, `"CUDA"`, `"NCCL"` and `"MORI"` are supported.
     """
     _SymmetricMemory.set_backend(name)
 
@@ -2705,12 +2715,38 @@ def get_mem_pool(device: _device) -> torch.cuda.MemPool | torch.xpu.MemPool:
     return _symm_mem_pools[device]
 
 
-def _cuda_get_out(
+# Backends without a dedicated op implement the one-sided APIs below through
+# the handle: loads and stores go through the peer's mapping of the allocation,
+# and signals use the handle's put_signal/wait_signal on channel 0. This needs
+# the peer to be reachable by load/store.
+
+
+def _check_peer_access(op: str, hdl: _SymmetricMemory, peer: int) -> None:
+    if hdl.buffer_ptrs[peer] == 0:
+        raise ValueError(
+            f"{op}: peer {peer} is not reachable by load/store with the "
+            f"{get_backend(hdl.device)} backend"
+        )
+
+
+def _lsa_get_out(
     dst: torch.Tensor, hdl: _SymmetricMemory, offset: int, size: int, peer: int
 ) -> None:
     storage_offset = hdl.offset // dst.element_size() + offset
     remote_src = hdl.get_buffer(peer, (size,), dst.dtype, storage_offset)
     dst.view(-1)[:size].copy_(remote_src)
+
+
+def _lsa_put_signal(src: torch.Tensor, hdl: _SymmetricMemory, peer: int) -> None:
+    _check_peer_access("put_signal", hdl, peer)
+    hdl.get_remote_tensor(peer, src.shape, src.dtype).copy_(src)
+    hdl.put_signal(peer)
+
+
+def _lsa_wait_signal(hdl: _SymmetricMemory, peer: int) -> None:
+    # The wait spins on the local pad, so check the peer the way its sender does.
+    _check_peer_access("wait_signal", hdl, peer)
+    hdl.wait_signal(peer)
 
 
 # One-sided communication APIs.
@@ -2762,8 +2798,9 @@ def get(
         raise ValueError("get: requested range exceeds symmetric allocation")
 
     backend = get_backend(dst.device)
-    if backend == "CUDA":
-        _cuda_get_out(dst, hdl, offset, size, peer)
+    if backend not in ("NVSHMEM", "NCCL"):
+        _check_peer_access("get", hdl, peer)
+        _lsa_get_out(dst, hdl, offset, size, peer)
         return
 
     # `hdl` is a pybind `_SymmetricMemory` object. Dispatcher expects the
@@ -2772,10 +2809,8 @@ def get(
     hdl_boxed = hdl.boxed() if hasattr(hdl, "boxed") else hdl
     if backend == "NVSHMEM":
         torch.ops.symm_mem.nvshmem_get_out(dst, hdl_boxed, offset, size, peer)
-    elif backend == "NCCL":
-        torch.ops.symm_mem.nccl_get_out(dst, hdl_boxed, offset, size, peer)
     else:
-        raise ValueError(f"get: unsupported backend: {backend}")
+        torch.ops.symm_mem.nccl_get_out(dst, hdl_boxed, offset, size, peer)
 
 
 def put_signal(src: torch.Tensor, hdl: _SymmetricMemory, peer: int) -> None:
@@ -2784,21 +2819,44 @@ def put_signal(src: torch.Tensor, hdl: _SymmetricMemory, peer: int) -> None:
 
     Put data to a peer's symmetric memory and signal the peer.
 
+    Copies ``src`` into ``peer``'s allocation backing ``hdl``, starting where
+    ``hdl``'s tensor starts, then signals ``peer``. The peer receives the
+    signal with :func:`wait_signal`, after which the data is visible to it.
+    The operation is issued on the current stream. ``src`` must be contiguous
+    and on the same device as ``hdl``.
+
+    The NCCL backend uses NCCL's one-sided API. Other backends store through
+    the peer's mapping of the allocation and then call ``hdl.put_signal(peer)``,
+    which requires ``peer`` to be reachable by load/store. That signal uses the
+    signal-pad slot that ``hdl.barrier()`` also uses, so ``peer`` must take it
+    with :func:`wait_signal` before it calls ``barrier()`` or another op that
+    synchronizes through the same allocation's signal pad, such as
+    :func:`reduce_scatter_offset`. Otherwise that barrier takes the signal as
+    this rank's arrival and returns early.
+
     Args:
         src (torch.Tensor): the source tensor to read data from.
         hdl (SymmetricMemory): the symmetric memory to put data to.
         peer (int): the peer to put data to.
     """
+    if src.device != hdl.device:
+        raise ValueError("put_signal: src must be on the same device as hdl")
+    if not src.is_contiguous():
+        raise ValueError("put_signal: src must be backed by contiguous memory")
+    if peer < 0 or peer >= hdl.world_size:
+        raise ValueError("put_signal: invalid peer")
+    if hdl.offset + src.numel() * src.element_size() > hdl.buffer_size:
+        raise ValueError("put_signal: src exceeds symmetric allocation")
+
     backend = get_backend(src.device)
-    # `hdl` is a pybind `_SymmetricMemory` object. Dispatcher expects the
-    # TorchBind custom class type `__torch__.torch.classes.c10d.SymmetricMemory`.
-    # Convert via `.boxed()`.
-    hdl_boxed = hdl.boxed() if hasattr(hdl, "boxed") else hdl
     if backend == "NCCL":
+        # `hdl` is a pybind `_SymmetricMemory` object. Dispatcher expects the
+        # TorchBind custom class type
+        # `__torch__.torch.classes.c10d.SymmetricMemory`. Convert via `.boxed()`.
+        hdl_boxed = hdl.boxed() if hasattr(hdl, "boxed") else hdl
         torch.ops.symm_mem.nccl_put_signal(src, hdl_boxed, peer)
-    # TODO: other backends' dispatch goes here
     else:
-        raise ValueError(f"put_signal: unsupported backend: {backend}")
+        _lsa_put_signal(src, hdl, peer)
 
 
 def wait_signal(hdl: _SymmetricMemory, peer: int) -> None:
@@ -2807,18 +2865,205 @@ def wait_signal(hdl: _SymmetricMemory, peer: int) -> None:
 
     Wait for a signal from a peer.
 
+    Waits, on the current stream, for one signal that ``peer`` sent with
+    :func:`put_signal` on ``hdl``. Backends other than NCCL wait with
+    ``hdl.wait_signal(peer)`` and, like :func:`put_signal`, require ``peer`` to
+    be reachable by load/store. On those backends, wait for every signal
+    before calling ``barrier()`` on the same allocation; see :func:`put_signal`.
+
     Args:
         hdl (SymmetricMemory): the symmetric memory handle on which to wait for a signal.
         peer (int): the peer to wait for a signal from.
     """
+    if peer < 0 or peer >= hdl.world_size:
+        raise ValueError("wait_signal: invalid peer")
+
     backend = get_backend(hdl.device)
-    # See note in `put_signal` about `_SymmetricMemory` vs TorchBind type.
-    hdl_boxed = hdl.boxed() if hasattr(hdl, "boxed") else hdl
     if backend == "NCCL":
+        # See note in `put_signal` about `_SymmetricMemory` vs TorchBind type.
+        hdl_boxed = hdl.boxed() if hasattr(hdl, "boxed") else hdl
         torch.ops.symm_mem.nccl_wait_signal(hdl_boxed, peer)
-    # TODO: other backends' dispatch goes here
     else:
-        raise ValueError(f"wait_signal: unsupported backend: {backend}")
+        _lsa_wait_signal(hdl, peer)
+
+
+def _peer_view(hdl: _SymmetricMemory, peer: int, t: torch.Tensor) -> torch.Tensor:
+    # `t`'s layout over `peer`'s copy of the allocation that `hdl` maps.
+    if hdl.offset % t.element_size() != 0:
+        raise RuntimeError("handle offset is not element-aligned")
+    span = 0
+    if t.numel() > 0:
+        span = 1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+    base = hdl.offset // t.element_size() + t.storage_offset()
+    buf = hdl.get_buffer(peer, (span,), t.dtype, base)
+    return buf.as_strided(t.shape, t.stride())
+
+
+def _rendezvous_lsa(op: str, input: torch.Tensor, group: str) -> _SymmetricMemory:
+    hdl = rendezvous(input, c10d.GroupName(group))
+    if hdl is None:
+        raise RuntimeError(f"{op}: input must be allocated via symmetric memory")
+    for peer in range(hdl.world_size):
+        _check_peer_access(op, hdl, peer)
+    return hdl
+
+
+def _lsa_reduce_scatter_offset(
+    input: torch.Tensor,
+    out: list[torch.Tensor],
+    group: str,
+    dim: int,
+    offsets: list[int] | None,
+    dst_ranks: list[int] | None,
+    red_op: str,
+) -> None:
+    op = "reduce_scatter_offset"
+    if red_op != "sum":
+        raise RuntimeError(f"{op}: only red_op='sum' is supported, got {red_op!r}")
+    if input.dim() != 2:
+        raise RuntimeError(f"{op}: input must be 2-D")
+    if dim not in (0, 1):
+        raise RuntimeError(f"{op}: dim must be 0 or 1, got {dim}")
+    if input.stride(-1) != 1:
+        raise RuntimeError(f"{op}: innermost dimension must be contiguous")
+    hdl = _rendezvous_lsa(op, input, group)
+    world_size, rank = hdl.world_size, hdl.rank
+
+    if offsets is None:
+        if input.size(dim) % world_size != 0:
+            raise RuntimeError(
+                f"{op}: input.size({dim})={input.size(dim)} must be divisible by "
+                f"group size ({world_size})"
+            )
+        block = input.size(dim) // world_size
+        offsets = [(i + 1) * block for i in range(world_size)]
+    n_blocks = len(offsets)
+    if dst_ranks is None:
+        dst_ranks = [i % world_size for i in range(n_blocks)]
+    if n_blocks == 0:
+        raise RuntimeError(f"{op}: must have at least one block")
+    if len(dst_ranks) != n_blocks:
+        raise RuntimeError(f"{op}: dst_ranks.size() must match offsets.size()")
+    if offsets[-1] > input.size(dim):
+        raise RuntimeError(f"{op}: offsets exceed input size along dim {dim}")
+    starts = [0, *offsets[:-1]]
+    # The j-th block owned by a rank must have the same size on every rank.
+    sizes: list[int] = []
+    seen = [0] * world_size
+    for i, dst_rank in enumerate(dst_ranks):
+        if not 0 <= dst_rank < world_size:
+            raise RuntimeError(f"{op}: invalid dst rank {dst_rank}")
+        size = offsets[i] - starts[i]
+        if size < 0:
+            raise RuntimeError(f"{op}: offsets must be non-decreasing")
+        j = seen[dst_rank]
+        seen[dst_rank] += 1
+        if j == len(sizes):
+            sizes.append(size)
+        elif sizes[j] != size:
+            raise RuntimeError(
+                f"{op}: all output at position j={j} must have equal size across "
+                "all ranks"
+            )
+    owned = [i for i, dst_rank in enumerate(dst_ranks) if dst_rank == rank]
+    if len(owned) * world_size != n_blocks:
+        raise RuntimeError(f"{op}: dst_ranks must distribute blocks evenly")
+    if len(out) != len(owned):
+        raise RuntimeError(f"{op}: len(out) must be {len(owned)}")
+    for j, (i, o) in enumerate(zip(owned, out)):
+        size = offsets[i] - starts[i]
+        shape = (input.size(0), size) if dim == 1 else (size, input.size(1))
+        if tuple(o.shape) != shape:
+            raise RuntimeError(f"{op}: out[{j}] must have shape {shape}")
+        if not o.is_contiguous():
+            raise RuntimeError(f"{op}: out[{j}] must be contiguous")
+        if o.dtype != input.dtype:
+            raise RuntimeError(f"{op}: out[{j}] must have the same dtype as input")
+
+    # Host work that can fail goes before the first barrier: a rank that raised
+    # between the barriers would leave its peers waiting in the second one.
+    peers = [_peer_view(hdl, peer, input) for peer in range(world_size)]
+    blocks = [
+        [p.narrow(dim, starts[i], offsets[i] - starts[i]) for p in peers] for i in owned
+    ]
+    # fp16/bf16 blocks sum in fp32 scratch; other dtypes sum straight into out.
+    totals = out
+    if input.dtype in (torch.float16, torch.bfloat16):
+        acc = torch.empty(
+            max(o.numel() for o in out), dtype=torch.float32, device=input.device
+        )
+        totals = [acc[: o.numel()].view(o.shape) for o in out]
+    # Every rank's input is complete before anyone reads it.
+    hdl.barrier()
+    for o, total, peer_blocks in zip(out, totals, blocks):
+        total.copy_(peer_blocks[0])
+        for block in peer_blocks[1:]:
+            total.add_(block)
+        if total is not o:
+            o.copy_(total)
+    # No rank reuses its input before every peer has read it.
+    hdl.barrier()
+
+
+def _lsa_all_to_all_nd(
+    input: torch.Tensor,
+    out: torch.Tensor,
+    scatter_dim: int,
+    gather_dim: int,
+    group: str,
+) -> None:
+    op = "all_to_all_nd"
+    if (scatter_dim, gather_dim) not in ((1, 0), (0, 1)):
+        raise RuntimeError(
+            f"{op}: unsupported (scatter_dim, gather_dim) = ({scatter_dim}, "
+            f"{gather_dim}); supported pairs are (1, 0) and (0, 1)"
+        )
+    if input.stride(-1) != 1:
+        raise RuntimeError(f"{op}: innermost dimension must be contiguous")
+    if not out.is_contiguous():
+        raise RuntimeError(f"{op}: out must be contiguous")
+    if out.dtype != input.dtype:
+        raise RuntimeError(f"{op}: out must have the same dtype as input")
+    hdl = _rendezvous_lsa(op, input, group)
+    world_size, rank = hdl.world_size, hdl.rank
+
+    # View input as [rows, G, local_cols] (scatter_dim=1) or
+    # [G, local_rows, cols] (scatter_dim=0), and out as [G, rows, local_cols]
+    # or [local_rows, G, cols].
+    split = 1 if scatter_dim == 1 else 0
+    if input.dim() == 2 and input.size(split) % world_size == 0:
+        src = input.unflatten(split, (world_size, -1))
+    elif input.dim() == 3 and input.size(split) == world_size:
+        src = input
+    else:
+        raise RuntimeError(
+            f"{op}: input must be 2-D with size({split}) divisible by the group "
+            f"size ({world_size}), or 3-D with size({split}) equal to it"
+        )
+    if scatter_dim == 1:
+        rows, _, local_cols = src.shape
+        shapes = ((world_size, rows, local_cols), (world_size * rows, local_cols))
+    else:
+        _, local_rows, cols = src.shape
+        shapes = ((local_rows, world_size, cols), (local_rows, world_size * cols))
+    if tuple(out.shape) not in shapes:
+        raise RuntimeError(f"{op}: out must have shape {shapes[0]} or {shapes[1]}")
+    dst = out.view(shapes[0])
+
+    # Views are built before the first barrier, as in reduce_scatter_offset.
+    copies = []
+    for peer in range(world_size):
+        remote = _peer_view(hdl, peer, src)
+        if scatter_dim == 1:
+            copies.append((dst[peer], remote[:, rank]))
+        else:
+            copies.append((dst[:, peer], remote[rank]))
+    # Every rank's input is complete before anyone reads it.
+    hdl.barrier()
+    for d, r in copies:
+        d.copy_(r)
+    # No rank reuses its input before every peer has read it.
+    hdl.barrier()
 
 
 def reduce_scatter_offset(
@@ -2854,6 +3099,11 @@ def reduce_scatter_offset(
     each ``j``, the ``j``-th owned block must have the same size across all
     ranks (so that ``out[j]`` has a uniform shape); different ``j``'s may
     differ.
+
+    The NCCL backend runs this as one kernel on an NCCL device communicator.
+    Other backends read every peer's ``input`` directly between two
+    ``barrier()`` calls on its handle, on the current stream, so every peer
+    must be directly addressable.
 
     Args:
         input (Tensor): 2-D tensor allocated via symmetric memory (innermost
@@ -2891,9 +3141,7 @@ def reduce_scatter_offset(
             input, out, group, dim, offsets, dst_ranks, red_op
         )
     else:
-        raise NotImplementedError(
-            f"reduce_scatter_offset: unsupported backend: {backend}"
-        )
+        _lsa_reduce_scatter_offset(input, out, group, dim, offsets, dst_ranks, red_op)
 
 
 def is_symm_mem_tensor(tensor: torch.Tensor) -> bool:
@@ -2940,6 +3188,11 @@ def all_to_all_nd(
     ``out[:, j, :]``. ``out`` must be contiguous with shape ``[local_rows, G, cols]`` or
     ``[local_rows, G * cols]`` (flattened gather and inner dims).
 
+    The NCCL backend runs this as one kernel on an NCCL device communicator.
+    Other backends read every peer's ``input`` directly between two
+    ``barrier()`` calls on its handle, on the current stream, so every peer
+    must be directly addressable.
+
     Args:
         input (Tensor): For ``(scatter_dim=1, gather_dim=0)``, 2-D ``[rows, G*local_cols]`` or
             3-D ``[rows, G, local_cols]`` in symmetric memory (innermost dimension contiguous).
@@ -2957,7 +3210,7 @@ def all_to_all_nd(
             input, out, scatter_dim, gather_dim, group
         )
     else:
-        raise NotImplementedError(f"all_to_all_nd: unsupported backend: {backend}")
+        _lsa_all_to_all_nd(input, out, scatter_dim, gather_dim, group)
 
 
 __all__ = [

@@ -4,6 +4,8 @@
 #include <ATen/core/ivalue.h>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 
+#include <functional>
+
 namespace c10d::symmetric_memory {
 
 // Validates a peer rank used to index the per-peer arrays of buffer/signal
@@ -150,6 +152,16 @@ C10_EXPORT void register_allocator(
 C10_EXPORT void register_availability(
     const std::string& name,
     c10::intrusive_ptr<SymmetricMemoryAllocator> allocator);
+
+// Lets a backend that is not part of libtorch be named before it is loaded.
+// The first time set_backend() or TORCH_SYMMMEM names `name`, `loader` runs and
+// is expected to call register_availability(name, ...). The loader owns the
+// name: it runs even if another library registered a backend under it, and its
+// registration replaces that one. It runs without the registry lock held, and
+// again at the next lookup if it throws.
+C10_EXPORT void register_backend_loader(
+    const std::string& name,
+    std::function<void()> loader);
 
 C10_EXPORT bool has_allocator(c10::DeviceType device_type);
 

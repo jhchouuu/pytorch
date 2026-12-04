@@ -2,10 +2,16 @@
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
 
 #include <ATen/EmptyTensor.h>
+#include <c10/util/StringUtil.h>
+#include <c10/util/env.h>
 #include <torch/custom_class.h>
 
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <mutex>
+#include <set>
+#include <unordered_set>
 
 namespace {
 
@@ -26,6 +32,14 @@ static bool is_finalizing_ = false;
 // Using std::atomic for thread safety when accessed from C++ without GIL.
 static std::atomic<size_t> configured_signal_pad_size_{0};
 
+// The backend named by TORCH_SYMMMEM. It is matched against registered backends
+// at lookup time rather than at load time, so that a backend registered by
+// another library (e.g. on import) can be named too.
+static const std::optional<std::string>& requested_backend() {
+  static const auto val = c10::utils::get_env("TORCH_SYMMMEM");
+  return val;
+}
+
 // NOLINTNEXTLINE(cppcoreguidelines-special-member-functions)
 class AllocatorMap {
  public:
@@ -40,6 +54,9 @@ class AllocatorMap {
       c10::DeviceType device_type,
       c10::intrusive_ptr<SymmetricMemoryAllocator> allocator) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // An allocator registered for a device type is also selectable by name,
+    // so `set_backend(get_backend(device))` works for the default backend.
+    avail_map_[allocator->name()] = allocator;
     map_[device_type] = std::move(allocator);
   }
 
@@ -50,7 +67,15 @@ class AllocatorMap {
     avail_map_[name] = std::move(allocator);
   }
 
+  void register_backend_loader(
+      const std::string& name,
+      std::function<void()> loader) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    loaders_[name] = std::move(loader);
+  }
+
   void set_backend(const std::string& name) {
+    maybe_load(name);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = avail_map_.find(name);
     TORCH_CHECK(
@@ -71,30 +96,43 @@ class AllocatorMap {
   }
 
   std::optional<std::string> get_backend(c10::DeviceType device_type) {
+    maybe_load_requested(device_type);
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = map_.find(device_type);
-    if (it == map_.end()) {
+    auto allocator = find_allocator(device_type);
+    if (!allocator) {
+      warn_if_unregistered();
       return std::nullopt;
     }
-    return it->second->name();
+    return allocator->name();
   }
 
   c10::intrusive_ptr<SymmetricMemoryAllocator> get_allocator(
       c10::DeviceType device_type) {
+    maybe_load_requested(device_type);
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = map_.find(device_type);
-    TORCH_CHECK(
-        it != map_.end(),
-        "SymmetricMemory does not support device type ",
-        device_type);
+    auto allocator = find_allocator(device_type);
+    if (!allocator) {
+      const auto& requested = requested_backend();
+      TORCH_CHECK(
+          !requested.has_value() || is_registered(*requested),
+          unregistered_message(requested.value_or("")),
+          " A backend provided by another library must be registered, "
+          "e.g. by importing that library, before its first use.");
+      TORCH_CHECK(
+          false, "SymmetricMemory does not support device type ", device_type);
+    }
     in_use_ = true;
-    return it->second;
+    return allocator;
   }
 
   bool has_allocator(c10::DeviceType device_type) {
+    maybe_load_requested(device_type);
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = map_.find(device_type);
-    return it != map_.end();
+    if (find_allocator(device_type)) {
+      return true;
+    }
+    warn_if_unregistered();
+    return false;
   }
 
   ~AllocatorMap() {
@@ -103,6 +141,109 @@ class AllocatorMap {
 
  private:
   AllocatorMap() = default;
+
+  // Runs the loader of `name` until it returns without throwing, even if
+  // another library registered a backend under that name: the loader owns the
+  // name, and its registration replaces that one. Runs without mutex_, since
+  // the loader registers the backend.
+  void maybe_load(const std::string& name) {
+    std::function<void()> loader;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (loaded_.contains(name)) {
+        return;
+      }
+      auto it = loaders_.find(name);
+      if (it == loaders_.end()) {
+        return;
+      }
+      loader = it->second;
+    }
+    loader();
+    std::lock_guard<std::mutex> lock(mutex_);
+    loaded_.insert(name);
+  }
+
+  // Loads the backend TORCH_SYMMMEM names, if `device_type` has none set yet.
+  void maybe_load_requested(c10::DeviceType device_type) {
+    const auto& requested = requested_backend();
+    if (!requested.has_value()) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (map_.contains(device_type)) {
+        return;
+      }
+    }
+    maybe_load(*requested);
+  }
+
+  // Requires mutex_. If no backend is set for `device_type`, selects the one
+  // TORCH_SYMMMEM names once it is registered for that device type.
+  c10::intrusive_ptr<SymmetricMemoryAllocator> find_allocator(
+      c10::DeviceType device_type) {
+    auto it = map_.find(device_type);
+    if (it != map_.end()) {
+      return it->second;
+    }
+    const auto& requested = requested_backend();
+    if (!requested.has_value()) {
+      return {};
+    }
+    auto avail = avail_map_.find(*requested);
+    if (avail == avail_map_.end() ||
+        avail->second->supported_device_type() != device_type) {
+      return {};
+    }
+    map_[device_type] = avail->second;
+    return avail->second;
+  }
+
+  // Requires mutex_. True if `name` is available or already set for a device
+  // type, as a backend TORCH_SYMMMEM selects at load time is.
+  bool is_registered(const std::string& name) const {
+    return avail_map_.contains(name) ||
+        std::any_of(map_.begin(), map_.end(), [&](const auto& entry) {
+             return entry.second->name() == name;
+           });
+  }
+
+  // Requires mutex_.
+  std::string registered_names() const {
+    std::set<std::string> names;
+    for (const auto& entry : avail_map_) {
+      names.insert(entry.first);
+    }
+    for (const auto& entry : map_) {
+      names.insert(entry.second->name());
+    }
+    return c10::Join(", ", names);
+  }
+
+  // Requires mutex_.
+  std::string unregistered_message(const std::string& name) const {
+    return c10::str(
+        "TORCH_SYMMMEM is set to '",
+        name,
+        "', but no SymmetricMemory backend with that name is registered "
+        "(registered: ",
+        registered_names(),
+        ").");
+  }
+
+  // Requires mutex_. Queries do not throw, so they report an unregistered
+  // TORCH_SYMMMEM name once instead.
+  void warn_if_unregistered() const {
+    const auto& requested = requested_backend();
+    if (requested.has_value() && !is_registered(*requested)) {
+      TORCH_WARN_ONCE(
+          unregistered_message(*requested),
+          " Until a backend with that name is registered (e.g. by importing "
+          "the library that provides it) or set_backend() is called, "
+          "get_backend() returns None and symmetric memory is not used.");
+    }
+  }
 
   std::mutex mutex_;
   std::unordered_map<
@@ -118,6 +259,11 @@ class AllocatorMap {
       std::string, // backend name "NVSHMEM", "CUDA", "NCCL", etc.
       c10::intrusive_ptr<SymmetricMemoryAllocator>>
       avail_map_;
+
+  // Backends that register themselves when first named, by name.
+  std::unordered_map<std::string, std::function<void()>> loaders_;
+  // Names whose loader has run successfully.
+  std::unordered_set<std::string> loaded_;
 
   bool in_use_ = false;
 };
@@ -201,6 +347,12 @@ void register_availability(
     const std::string& name,
     c10::intrusive_ptr<SymmetricMemoryAllocator> allocator) {
   AllocatorMap::get().register_availability(name, std::move(allocator));
+}
+
+void register_backend_loader(
+    const std::string& name,
+    std::function<void()> loader) {
+  AllocatorMap::get().register_backend_loader(name, std::move(loader));
 }
 
 void set_backend(const std::string& name) {
@@ -356,6 +508,9 @@ C10_EXPORT void register_mempool_allocator(
 // Get allocator for MemPool given device
 TORCH_API std::shared_ptr<c10::Allocator> get_mempool_allocator(
     c10::Device device) {
+  // The pool's first allocation looks the backend up under the caching
+  // allocator's lock, so run a TORCH_SYMMMEM backend's loader here instead.
+  (void)AllocatorMap::get().get_backend(device.type());
   return MemPoolAllocatorMap::get().get_mempool_allocator(device);
 }
 

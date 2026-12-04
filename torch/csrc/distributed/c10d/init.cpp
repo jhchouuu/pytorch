@@ -1716,6 +1716,17 @@ instead.)")
 #endif
   });
 
+#ifdef USE_ROCM
+  // The "MORI" backend lives in the optional torch._mori extension, which is
+  // loaded the first time the backend is named; on a build without it, the
+  // loader raises an ImportError saying so.
+  ::c10d::symmetric_memory::register_backend_loader("MORI", [] {
+    py::gil_scoped_acquire gil;
+    py::module_::import("torch.distributed._symmetric_memory._mori")
+        .attr("_load_backend")();
+  });
+#endif
+
   using SymmetricMemory = ::c10d::symmetric_memory::SymmetricMemory;
   py::class_<SymmetricMemory, c10::intrusive_ptr<SymmetricMemory>>(
       module, "_SymmetricMemory")
@@ -1739,6 +1750,18 @@ instead.)")
           &::c10d::symmetric_memory::has_multicast_support)
       .def_static("set_backend", &::c10d::symmetric_memory::set_backend)
       .def_static("get_backend", &::c10d::symmetric_memory::get_backend)
+      .def_static(
+          "_register_backend_loader",
+          [](const std::string& name, py::function loader) {
+            // Leaked on purpose: the registry outlives the interpreter.
+            auto* fn = new py::function(std::move(loader));
+            ::c10d::symmetric_memory::register_backend_loader(name, [fn] {
+              py::gil_scoped_acquire gil;
+              (*fn)();
+            });
+          },
+          py::arg("name"),
+          py::arg("loader"))
       .def_static(
           "is_symm_mem_tensor",
           &::c10d::symmetric_memory::is_symm_mem_tensor,

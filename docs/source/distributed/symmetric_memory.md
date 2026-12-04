@@ -38,8 +38,8 @@ project-wide PyTorch stability levels or backward-compatibility guarantees:
 | `multimem_one_shot_all_reduce`, `multimem_one_shot_all_reduce_out`, and `multimem_one_shot_reduce_out` | Experimental | Hardware-specific | Compiler-oriented multimem variants. Their reduction order is not fixed, so all ranks are not guaranteed to receive bitwise-identical results. |
 | `get_remote_tensors` | Alpha | Hardware-specific | Create local tensor views of peer allocations when every peer is directly addressable. The views require explicit cross-rank synchronization. |
 | `nvshmem_*`, `all_to_all_vdev*`, `tile_reduce`, and `multi_root_tile_reduce` | Alpha | Backend-specific | NVSHMEM or rocSHMEM transport and device-driven collectives. Availability differs by operation and SHMEM implementation. |
-| `reduce_scatter_offset` and `all_to_all_nd` | Alpha | Backend-specific | NCCL-backend routing and multidimensional all-to-all. |
-| `put_signal` and `wait_signal` | Experimental | Backend-specific | One-sided signaling; currently implemented only for the NCCL backend. |
+| `reduce_scatter_offset` and `all_to_all_nd` | Alpha | Hardware-specific | Routed reduce-scatter and multidimensional all-to-all. The NCCL backend uses NCCL device communicators; other backends require every peer to be directly addressable. |
+| `put_signal` and `wait_signal` | Experimental | Hardware-specific | One-sided put with signaling. The NCCL backend uses NCCL's one-sided API; other backends require the peer to be directly addressable and signal through the slot that `barrier()` uses, so the receiver must wait for each signal before it calls `barrier()` on that allocation. |
 | `_low_contention_*`, `_async_input_mm`, `_rendezvous`, and `_barrier` | Internal | Compiler-facing | Compiler and dispatcher implementation details. |
 | `one_shot_all_reduce_copy`, `one_shot_all_reduce_copy_out`, `two_shot_all_reduce_out`, and `reduce_scatter_out` | Internal | Compiler-facing | Compiler buffer-planning variants. Use the documented allocating or in-place operator instead. |
 | `stream_write_value32_`, `memset32_`, `memcpy_to_multicast_`, and raw `nccl_*` operators | Internal | Backend implementation | Kernel composition or backend dispatch. Use a documented Python wrapper instead. |
@@ -58,8 +58,9 @@ compiler to select a Symmetric Memory fusion when applicable.
 (symmetric-memory-stream-ordering)=
 ### Stream ordering
 
-Built-in CUDA-backend barriers, signal operations, and collectives, and the
-NCCL backend's `barrier`, `reduce_scatter_offset`, and `all_to_all_nd`, run in
+Built-in CUDA-backend barriers, signal operations, and collectives, the MORI
+backend's `barrier`, `put_signal`, and `wait_signal`, and the NCCL backend's
+`barrier`, `reduce_scatter_offset`, and `all_to_all_nd`, run in
 issue order across streams for each process group and device: they share the
 group's signal pad or the barriers of its NCCL device communicator. Under CUDA
 graph capture, the operations of the capture in progress are ordered among
@@ -71,6 +72,58 @@ operations built on NCCL's own signal APIs (`ncclSignal`, `ncclPutSignal`,
 `ncclWaitSignal`), such as the NCCL backend's `put_signal` and `wait_signal`,
 or custom kernels that use a raw signal-pad tensor. Issue those uncovered
 operations for a group from one stream, or explicitly order their streams.
+
+## Backends
+
+A backend provides the allocator behind `empty` and `rendezvous`. Select one
+with {func}`set_backend` before the first allocation, or with the
+`TORCH_SYMMMEM` environment variable.
+
+| Backend | Platform | Notes |
+| --- | --- | --- |
+| `CUDA` | CUDA, ROCm | The default. |
+| `NVSHMEM` | CUDA (NVSHMEM), ROCm (rocSHMEM) | Needs the SHMEM library; provides the `nvshmem_*` operators. |
+| `NCCL` | CUDA, ROCm (RCCL) | Registers allocations as NCCL windows. |
+| `MORI` | ROCm (gfx942, gfx950, gfx1250) | Groups within one node. Built with `USE_MORI=1`; the runtime comes from the `amd-mori` package. See [MORI backend](mori-backend). |
+
+(mori-backend)=
+### MORI backend
+
+The `MORI` backend maps symmetric allocations with MORI-CCO, AMD's
+communication library. PyTorch includes it when built with `USE_MORI=1`, but
+loads it only when it is selected: `import torch` does not load MORI. At first
+use, PyTorch reuses the MORI runtime that `import mori` loaded, or loads the
+`libmori_cco.so.1` installed by the `amd-mori` package (`pip install
+amd-mori`). Without that package, selecting the backend raises an `ImportError`.
+A build with `USE_MORI=1` owns the name `MORI`: selecting it replaces a backend
+that `amd-mori` registered under that name (`mori.allocator`, for builds
+without it).
+
+```python
+import torch.distributed as dist
+import torch.distributed._symmetric_memory as symm_mem
+
+symm_mem.set_backend("MORI")  # or run with TORCH_SYMMMEM=MORI
+t = symm_mem.empty(4096, device="cuda")
+hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
+```
+
+- Allocations are HIP virtual-memory allocations. The first `rendezvous` of a
+  tensor with a group maps it into every peer, and gives that (tensor, group)
+  pair its own signal pad. Every rank of the group must reach the others'
+  memory by load and store, which means one node or one fabric domain; a
+  `rendezvous` with any other group raises an error.
+- `barrier`, `put_signal`, and `wait_signal` follow the CUDA backend's
+  signal-pad protocol on the current stream, with channels and timeouts.
+  Built-in collectives such as `one_shot_all_reduce` work unchanged on those
+  groups.
+- `empty` and the first `rendezvous` of a tensor with a group cannot be
+  captured in a graph; later `rendezvous` calls and the collectives can.
+- MemPool is supported.
+- Kernels written against MORI's device API can get the MORI-CCO device
+  window of a rendezvous, and a device communicator of its group, from
+  `torch._mori.window(hdl)`, `torch._mori.signal_pad_window(hdl)`, and
+  `torch._mori.dev_comm(hdl)`. They are valid while the handle lives.
 
 ## Why Symmetric Memory?
 
@@ -345,8 +398,8 @@ result tensor will be created from symmetric memory too.
         y = torch.mm(x, w)
 ```
 
-As of torch 2.11, the `CUDA` and `NVSHMEM` backends support MemPool. MemPool
-support of the `NCCL` backend is in progress.
+As of torch 2.11, the `CUDA` and `NVSHMEM` backends support MemPool, and so
+does the `MORI` backend. MemPool support of the `NCCL` backend is in progress.
 
 :::{warning}
 Allocations from a CUDA symmetric memory pool must remain symmetric across

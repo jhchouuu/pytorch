@@ -78,6 +78,8 @@ from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
     getRocmVersion,
     instantiate_parametrized_tests,
+    IS_FBCODE,
+    IS_SANDCASTLE,
     isRocmArchAnyOf,
     lazy_skip_if,
     MI300_ARCH,
@@ -95,9 +97,14 @@ from torch.testing._internal.common_utils import (
     xfailIf,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
+from torch.utils._python_dispatch import TorchDispatchMode
 
 
 test_contexts = [nullcontext, _test_mode]
+
+# Backends whose barrier and signals are torch's signal-pad kernels, ordered by
+# GroupStreamGuard.
+_SIGNAL_PAD_BACKENDS = ("CUDA", "MORI")
 
 
 def _mxfp8_quantize(t: torch.Tensor):
@@ -324,6 +331,22 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
                 alloc_id=alloc_id,
             )
 
+    @skipIf(
+        not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
+    )
+    @skip_if_lt_x_gpu(2)
+    def test_set_backend_to_current(self) -> None:
+        # Selecting the backend in use is a no-op, including a default backend
+        # that was never selected by name.
+        backend = symm_mem.get_backend(self.device)
+        self.assertIsNotNone(backend)
+        symm_mem.set_backend(backend)
+        self.assertEqual(symm_mem.get_backend(self.device), backend)
+        # Still a no-op once the backend has been used.
+        symm_mem.empty(64, device=self.device)
+        symm_mem.set_backend(backend)
+        self.assertEqual(symm_mem.get_backend(self.device), backend)
+
     @skip_if_rocm_multiprocess
     @skipIf(device_type != "cuda", "NVLink DMA connectivity detection is CUDA-specific")
     @skip_if_lt_x_gpu(2)
@@ -438,10 +461,10 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         # implicitly using the default stream.
         self._init_process()
 
-        # Only the CUDA backend is fixed; NCCL/NVSHMEM still issue these ops
-        # synchronously on the default stream.
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        # Only the CUDA and MORI backends are fixed; NCCL/NVSHMEM still issue
+        # these ops synchronously on the default stream.
+        if symm_mem.get_backend(self.device) not in ("CUDA", "MORI"):
+            self.skipTest("test applies to the CUDA and MORI symm mem backends")
 
         stream = device_module.Stream()
         with torch.profiler.profile(
@@ -543,8 +566,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         symm_mem_barrier, index the pad this way, so the layout must not move.
         """
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
         t = symm_mem.empty(64, device=self.device)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
         channel = 3
@@ -1123,6 +1146,280 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         dist.barrier()
 
     @skipIfXpu(
+        msg="XPU symm mem gaps are tracked in https://github.com/intel/torch-xpu-ops/issues/5404"
+    )
+    @skipIf(
+        not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
+    )
+    @skip_if_lt_x_gpu(2)
+    def test_put_wait_signal(self) -> None:
+        self._init_process()
+        if symm_mem.get_backend(self.device) == "NCCL":
+            self.skipTest("covered by NCCLSymmetricMemoryTest.test_put_wait_signal")
+        group_name = dist.group.WORLD.group_name
+        next_peer = (self.rank + 1) % self.world_size
+        prev_peer = (self.rank - 1) % self.world_size
+
+        numel = 1024
+        src = torch.empty(numel, device=self.device)
+        dst = symm_mem.empty(numel, device=self.device).fill_(-1)
+        hdl = symm_mem.rendezvous(dst, group=group_name)
+        # Peers' fills land before this rank's first put.
+        hdl.barrier()
+
+        # Ring; several rounds check that each wait consumes exactly one signal.
+        for step in range(3):
+            src.fill_(self.rank * 10 + step)
+            symm_mem.put_signal(src, hdl, next_peer)
+            symm_mem.wait_signal(hdl, prev_peer)
+            self.assertEqual(dst, torch.full_like(dst, prev_peer * 10 + step))
+            # Everyone has read dst before the next round overwrites it.
+            hdl.barrier()
+
+        # A partial put only writes the head of the peer's tensor.
+        symm_mem.put_signal(src[:16].fill_(-2), hdl, next_peer)
+        symm_mem.wait_signal(hdl, prev_peer)
+        self.assertEqual(dst[:16], torch.full_like(dst[:16], -2))
+        self.assertEqual(dst[16:], torch.full_like(dst[16:], prev_peer * 10 + 2))
+        hdl.barrier()
+
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            symm_mem.put_signal(src[::2], hdl, next_peer)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            symm_mem.put_signal(
+                torch.empty(hdl.buffer_size + 1, dtype=torch.uint8, device=self.device),
+                hdl,
+                next_peer,
+            )
+        with self.assertRaisesRegex(ValueError, "invalid peer"):
+            symm_mem.put_signal(src, hdl, self.world_size)
+        with self.assertRaisesRegex(ValueError, "invalid peer"):
+            symm_mem.wait_signal(hdl, -1)
+
+    @skipIfXpu(
+        msg="XPU symm mem gaps are tracked in https://github.com/intel/torch-xpu-ops/issues/5404"
+    )
+    @skipIf(
+        not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
+    )
+    @skip_if_lt_x_gpu(2)
+    def test_put_wait_signal_unreachable_peer(self) -> None:
+        self._init_process()
+        if symm_mem.get_backend(self.device) == "NCCL":
+            self.skipTest("NCCL reaches peers through its own API")
+        group_name = dist.group.WORLD.group_name
+        peer = (self.rank + 1) % self.world_size
+        t = symm_mem.empty(16, device=self.device)
+        hdl = symm_mem.rendezvous(t, group=group_name)
+
+        class NoLoadStore:
+            # hdl as seen by a rank that cannot load/store `peer`'s memory.
+            def __init__(self) -> None:
+                self.buffer_ptrs = [
+                    0 if r == peer else ptr for r, ptr in enumerate(hdl.buffer_ptrs)
+                ]
+
+            def __getattr__(self, name):
+                return getattr(hdl, name)
+
+            def put_signal(self, *args, **kwargs):
+                raise AssertionError("put_signal was enqueued")
+
+            def wait_signal(self, *args, **kwargs):
+                raise AssertionError("wait_signal was enqueued")
+
+        # Both ends of the pair raise, so neither is left waiting on the other.
+        with self.assertRaisesRegex(ValueError, "not reachable"):
+            symm_mem.put_signal(t, NoLoadStore(), peer)
+        with self.assertRaisesRegex(ValueError, "not reachable"):
+            symm_mem.wait_signal(NoLoadStore(), peer)
+
+    @skipIfXpu(
+        msg="XPU symm mem gaps are tracked in https://github.com/intel/torch-xpu-ops/issues/5404"
+    )
+    @skipIf(
+        not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
+    )
+    @skip_if_lt_x_gpu(2)
+    @parametrize("dim", [0, 1])
+    @parametrize("uneven", [False, True])
+    def test_reduce_scatter_offset(self, dim: int, uneven: bool) -> None:
+        self._init_process()
+        if symm_mem.get_backend(self.device) == "NCCL":
+            self.skipTest("covered by NCCLSymmetricMemoryTest")
+        group_name = dist.group.WORLD.group_name
+        world_size = self.world_size
+        other = 8  # size of the dimension that is not sharded
+
+        # Two blocks per rank, round-robin; the j-th owned blocks share a size.
+        block_sizes = [4] * world_size + [12 if uneven else 4] * world_size
+        offsets = list(itertools.accumulate(block_sizes))
+        starts = [0, *offsets[:-1]]
+        dst_ranks = [i % world_size for i in range(len(block_sizes))]
+        shape = (offsets[-1], other) if dim == 0 else (other, offsets[-1])
+        buf = symm_mem.empty(*shape, device=self.device)
+        for i, (start, size) in enumerate(zip(starts, block_sizes)):
+            buf.narrow(dim, start, size).fill_((self.rank + 1) * (i + 1))
+        symm_mem.rendezvous(buf, group=group_name)
+        expected_buf = buf.clone()
+
+        owned = [i for i, r in enumerate(dst_ranks) if r == self.rank]
+        out = [
+            torch.empty(
+                (block_sizes[i], other) if dim == 0 else (other, block_sizes[i]),
+                device=self.device,
+            )
+            for i in owned
+        ]
+        symm_mem.reduce_scatter_offset(
+            buf, out, group_name, dim=dim, offsets=offsets, dst_ranks=dst_ranks
+        )
+        rank_sum = sum(r + 1 for r in range(world_size))
+        for i, o in zip(owned, out):
+            self.assertEqual(o, torch.full_like(o, rank_sum * (i + 1)))
+        self.assertEqual(buf, expected_buf)
+
+        # Default offsets and dst_ranks: one equal block per rank.
+        shape = (4 * world_size, other) if dim == 0 else (other, 4 * world_size)
+        buf = symm_mem.empty(*shape, device=self.device).fill_(self.rank + 1)
+        symm_mem.rendezvous(buf, group=group_name)
+        out = [torch.empty((4, other) if dim == 0 else (other, 4), device=self.device)]
+        symm_mem.reduce_scatter_offset(buf, out, group_name, dim=dim)
+        self.assertEqual(out[0], torch.full_like(out[0], rank_sum))
+
+        # Same exception type as the NCCL op's checks.
+        with self.assertRaisesRegex(RuntimeError, r"len\(out\) must be 1"):
+            symm_mem.reduce_scatter_offset(buf, [], group_name, dim=dim)
+
+    @skipIfXpu(
+        msg="XPU symm mem gaps are tracked in https://github.com/intel/torch-xpu-ops/issues/5404"
+    )
+    @skipIf(
+        not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
+    )
+    @skip_if_lt_x_gpu(2)
+    @parametrize("scatter_dim", [0, 1])
+    @parametrize("input_3d", [False, True])
+    @parametrize("out_2d", [False, True])
+    def test_all_to_all_nd(
+        self, scatter_dim: int, input_3d: bool, out_2d: bool
+    ) -> None:
+        self._init_process()
+        if symm_mem.get_backend(self.device) == "NCCL":
+            self.skipTest("covered by NCCLSymmetricMemoryTest")
+        group_name = dist.group.WORLD.group_name
+        world_size = self.world_size
+        rows, cols = 3, 4
+
+        # Block k of each rank's input holds 100 * rank + k.
+        if scatter_dim == 1:
+            buf = symm_mem.empty(rows, world_size, cols, device=self.device)
+            for k in range(world_size):
+                buf[:, k].fill_(100 * self.rank + k)
+            if not input_3d:
+                buf = buf.view(rows, world_size * cols)
+            out_shape = (world_size, rows, cols)
+            if out_2d:
+                out_shape = (world_size * rows, cols)
+        else:
+            buf = symm_mem.empty(world_size, rows, cols, device=self.device)
+            for k in range(world_size):
+                buf[k].fill_(100 * self.rank + k)
+            if not input_3d:
+                buf = buf.view(world_size * rows, cols)
+            out_shape = (rows, world_size, cols)
+            if out_2d:
+                out_shape = (rows, world_size * cols)
+        symm_mem.rendezvous(buf, group=group_name)
+        out = torch.empty(out_shape, device=self.device)
+
+        symm_mem.all_to_all_nd(buf, out, scatter_dim, 1 - scatter_dim, group=group_name)
+        for peer in range(world_size):
+            if scatter_dim == 1:
+                received = out.view(world_size, rows, cols)[peer]
+            else:
+                received = out.view(rows, world_size, cols)[:, peer]
+            self.assertEqual(
+                received,
+                torch.full((rows, cols), 100.0 * peer + self.rank, device=self.device),
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "unsupported"):
+            symm_mem.all_to_all_nd(buf, out, scatter_dim, scatter_dim, group=group_name)
+
+    @skipIfXpu(
+        msg="XPU symm mem gaps are tracked in https://github.com/intel/torch-xpu-ops/issues/5404"
+    )
+    @skipIf(
+        not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch"
+    )
+    @skip_if_lt_x_gpu(2)
+    @parametrize("dtype", [torch.float, torch.bfloat16])
+    def test_generic_routed_ops_only_copy_between_barriers(
+        self, dtype: torch.dtype
+    ) -> None:
+        # A rank that raised between the two barriers would leave its peers
+        # waiting in the second one, so only copies may run there.
+        self._init_process()
+        if symm_mem.get_backend(self.device) == "NCCL":
+            self.skipTest("NCCL runs each op as one kernel")
+        group_name = dist.group.WORLD.group_name
+        world_size = self.world_size
+        events: list[str] = []
+
+        class RecordOps(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                events.append(func.overloadpacket.__name__)
+                return func(*args, **(kwargs or {}))
+
+        class RecordHandle:
+            def __init__(self, hdl) -> None:
+                self._hdl = hdl
+
+            def __getattr__(self, name):
+                return getattr(self._hdl, name)
+
+            def barrier(self, *args, **kwargs):
+                events.append("barrier")
+                return self._hdl.barrier(*args, **kwargs)
+
+            def get_buffer(self, *args, **kwargs):
+                events.append("get_buffer")
+                return self._hdl.get_buffer(*args, **kwargs)
+
+        rendezvous = symm_mem.rendezvous
+
+        def run(op, buf, *args, **kwargs):
+            rendezvous(buf, group=group_name)
+            events.clear()
+            with (
+                mock.patch.object(
+                    symm_mem,
+                    "rendezvous",
+                    lambda t, group: RecordHandle(rendezvous(t, group)),
+                ),
+                RecordOps(),
+            ):
+                op(buf, *args, **kwargs)
+            barriers = [i for i, e in enumerate(events) if e == "barrier"]
+            self.assertEqual(len(barriers), 2)
+            self.assertLessEqual(
+                set(events[barriers[0] + 1 : barriers[1]]), {"copy_", "add_"}
+            )
+
+        buf = symm_mem.empty(4 * world_size, 8, dtype=dtype, device=self.device)
+        buf.fill_(self.rank + 1)
+        out = [torch.empty(4, 8, dtype=dtype, device=self.device)]
+        run(symm_mem.reduce_scatter_offset, buf, out, group_name, dim=0)
+        self.assertEqual(out[0], torch.full_like(out[0], sum(range(1, world_size + 1))))
+
+        buf = symm_mem.empty(world_size, 3, 4, dtype=dtype, device=self.device)
+        buf.copy_(torch.arange(world_size, device=self.device).view(-1, 1, 1))
+        out = torch.empty(3, world_size, 4, dtype=dtype, device=self.device)
+        run(symm_mem.all_to_all_nd, buf, out, 0, 1, group=group_name)
+        self.assertEqual(out, torch.full_like(out, self.rank))
+
+    @skipIfXpu(
         msg="XPU symm mem aborts (SIGABRT) instead of raising: https://github.com/intel/torch-xpu-ops/issues/5404"
     )
     @skipIf(
@@ -1184,8 +1481,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         completes before every rank arrived and the fill on stream B lands
         before the fill on stream A. The peer then reads the wrong value."""
         self._init_process()
-        if symm_mem.get_backend(self.device) not in ("CUDA", "XPU"):
-            self.skipTest("test applies to the CUDA and XPU symm mem backends")
+        if symm_mem.get_backend(self.device) not in (*_SIGNAL_PAD_BACKENDS, "XPU"):
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
@@ -1226,8 +1523,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         signal, so round two completes out of order and the final fill is not
         the one the peer observes."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
@@ -1273,8 +1570,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         recorded at the start of B's guard instead of right after A's launch,
         B would also wait for the sleep and this would fail."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
@@ -1319,8 +1616,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         import threading
 
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
@@ -1393,8 +1690,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         here differ by name, so this covers group isolation generally, not the
         identity keying, which only differs under thread isolation mode."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t_a = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         t_b = symm_mem.empty(64, dtype=torch.float32, device=device_type)
@@ -1462,8 +1759,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         Exercises the GroupStreamGuard placement in
         CUDASymmetricMemoryOps.cu."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         group_name = dist.group.WORLD.group_name
 
@@ -1502,8 +1799,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         """A barrier captured in a CUDA graph replays correctly. Inside a
         capture the guard's event record and wait become graph nodes."""
         self._init_process()
-        if symm_mem.get_backend(self.device) not in ("CUDA", "XPU"):
-            self.skipTest("test applies to the CUDA and XPU symm mem backends")
+        if symm_mem.get_backend(self.device) not in (*_SIGNAL_PAD_BACKENDS, "XPU"):
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
@@ -1541,8 +1838,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         graph, recorded only when the graph runs, so waiting on it from
         outside the capture is invalid."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
@@ -1584,8 +1881,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         rank. Replayed several times: a balanced pad protocol must leave the
         pad zero between replays."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, dtype=torch.float32, device=device_type)
         hdl = symm_mem.rendezvous(t, group=dist.group.WORLD)
@@ -1665,8 +1962,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         Checked on a captured graph that is never replayed, with op_b on a
         stream forked before op_a. One op per guarded call site."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
         if "multimem" in op_a + op_b and not _SymmetricMemory.has_multicast_support(
             DeviceType.CUDA, self.device.index
         ):
@@ -1713,8 +2010,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         or of another group. b must stay blocked on the same group, and once
         the first gate opens it must finish with the second still closed."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         group_b = (
             dist.group.WORLD
@@ -1750,8 +2047,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         unlike torch.cuda.graph does not synchronize the device first, so a is
         still held when the capture runs."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         t = symm_mem.empty(64, device="cuda")
         hdl = symm_mem.rendezvous(t, dist.group.WORLD)
@@ -1787,8 +2084,8 @@ class SymmetricMemoryTest(MultiProcContinuousTest):
         on another stream in a capture it cannot see, and two barriers forked
         inside it are ordered. The eager ordering is kept across both."""
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("test applies to the CUDA symm mem backend")
+        if symm_mem.get_backend(self.device) not in _SIGNAL_PAD_BACKENDS:
+            self.skipTest("test applies to backends using the signal-pad kernels")
 
         hdl = symm_mem.rendezvous(symm_mem.empty(64, device="cuda"), dist.group.WORLD)
         barrier = [lambda: hdl.barrier(channel=0)]
@@ -3507,8 +3804,10 @@ class SymmetricMemoryTestCudaGraph(MultiProcContinuousTest):
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
     def test_alloc_and_first_rendezvous_during_capture_raise(self) -> None:
         self._init_process()
-        if symm_mem.get_backend(self.device) != "CUDA":
-            self.skipTest("the capture guard is implemented in the CUDA backend")
+        if symm_mem.get_backend(self.device) not in ("CUDA", "MORI"):
+            self.skipTest(
+                "the capture guard is implemented in the CUDA and MORI backends"
+            )
         group_name = dist.group.WORLD.group_name
         msg = "capturing a graph"
 
@@ -4235,6 +4534,12 @@ class SymmMemCleanupTest(TestCase):
             self.skipTest("NCCL symmetric memory requires NCCL >= 2.27")
         if backend == "NVSHMEM" and not symm_mem.is_nvshmem_available():
             self.skipTest("NVSHMEM is not available")
+        if backend == "MORI":
+            from torch.distributed._symmetric_memory._mori import _unavailable_reason
+
+            reason = _unavailable_reason()
+            if reason is not None and os.environ.get("TORCH_TEST_REQUIRE_MORI") != "1":
+                self.skipTest(reason)
         script = f"""
 import torch
 import torch.distributed as dist
@@ -4268,7 +4573,7 @@ tensor = _SymmetricMemory.empty_strided_p2p((1024,), (1,), torch.float32, device
         )
         return result
 
-    @parametrize("backend", ["CUDA", "NCCL", "NVSHMEM"])
+    @parametrize("backend", ["CUDA", "NCCL", "NVSHMEM", "MORI"])
     def test_free_waits_for_pending_work(self, device, backend):
         self._run_cleanup(
             device,
@@ -4328,6 +4633,234 @@ tensor = _SymmetricMemory.empty_strided_p2p((1024,), (1,), torch.float32, device
 
 
 instantiate_device_type_tests(SymmMemCleanupTest, globals(), only_for="cuda")
+
+
+@skipIf(not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch")
+class SymmMemBackendEnvTest(TestCase):
+    # TORCH_SYMMMEM is read when libtorch loads, so each case runs in a fresh
+    # interpreter.
+    def _run_script(self, script: str, symmmem: str, timeout: int = 120):
+        env = {**os.environ, "TORCH_SYMMMEM": symmmem}
+        return subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(script)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    @requires_cuda
+    def test_unregistered_backend(self) -> None:
+        # A name no backend has registered (yet) must not abort `import torch`;
+        # it is checked at the first allocator lookup instead.
+        result = self._run_script(
+            """
+            import torch
+            import torch.distributed._symmetric_memory as symm_mem
+
+            assert symm_mem.get_backend("cuda") is None
+            assert not symm_mem.is_symm_mem_tensor(torch.empty(1, device="cuda"))
+            try:
+                symm_mem.empty(16, device="cuda:0")
+            except RuntimeError as e:
+                msg = str(e)
+                assert "TORCH_SYMMMEM is set to 'NOT_A_BACKEND'" in msg, msg
+                assert "CUDA" in msg, msg
+            else:
+                raise AssertionError("allocated with an unregistered backend")
+
+            # An explicit selection still works.
+            symm_mem.set_backend("CUDA")
+            t = symm_mem.empty(16, device="cuda:0")
+            assert symm_mem.is_symm_mem_tensor(t)
+            assert symm_mem.get_backend("cuda") == "CUDA"
+            """,
+            "NOT_A_BACKEND",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Queries do not raise, so they warn about the name once.
+        self.assertEqual(
+            result.stderr.count("TORCH_SYMMMEM is set to 'NOT_A_BACKEND'"),
+            1,
+            result.stderr,
+        )
+        self.assertIn("get_backend() returns None", result.stderr)
+
+    @requires_cuda
+    def test_unsupported_device_type_with_backend_set_at_load(self) -> None:
+        # The backend TORCH_SYMMMEM names is set while libtorch loads. A lookup
+        # for a device type with no backend must not blame the variable.
+        result = self._run_script(
+            """
+            import torch
+            import torch.distributed._symmetric_memory as symm_mem
+
+            assert symm_mem.get_backend("cuda") == "CUDA"
+            try:
+                symm_mem.empty(16, device="cpu")
+            except RuntimeError as e:
+                msg = str(e)
+                assert "does not support device type cpu" in msg, msg
+                assert "TORCH_SYMMMEM" not in msg, msg
+            else:
+                raise AssertionError("allocated on cpu")
+            """,
+            "CUDA",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @requires_cuda
+    @skipIf(IS_FBCODE or IS_SANDCASTLE, "load_inline doesn't work in fbcode")
+    def test_backend_registered_after_import(self) -> None:
+        # TORCH_SYMMMEM may name a backend that a library registers after
+        # `import torch`; the first lookup after that selects it.
+        backend_src = textwrap.dedent(
+            """
+            #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
+
+            namespace {
+            using namespace c10d::symmetric_memory;
+
+            class LateAllocator : public SymmetricMemoryAllocator {
+             public:
+              void* alloc(size_t, int, const std::optional<std::string>&) override {
+                TORCH_CHECK(false, "TEST_LATE does not allocate");
+              }
+              void free(void*) override {}
+              size_t get_alloc_size(void*) override {
+                return 0;
+              }
+              c10::intrusive_ptr<SymmetricMemory> rendezvous(
+                  void*,
+                  const std::optional<std::string>&) override {
+                TORCH_CHECK(false, "TEST_LATE does not rendezvous");
+              }
+              bool has_multicast_support(int) override {
+                return false;
+              }
+              c10::DeviceType supported_device_type() override {
+                return c10::DeviceType::CUDA;
+              }
+              std::string name() override {
+                return "TEST_LATE";
+              }
+            };
+
+            // Registers the backend when the library is loaded.
+            struct RegisterLateAllocator {
+              RegisterLateAllocator() {
+                register_availability(
+                    "TEST_LATE", c10::make_intrusive<LateAllocator>());
+              }
+            } register_late_allocator;
+            } // namespace
+            """
+        )
+        result = self._run_script(
+            f"""
+            import tempfile
+
+            import torch
+            import torch.distributed._symmetric_memory as symm_mem
+            from torch.utils.cpp_extension import load_inline
+
+            assert symm_mem.get_backend("cuda") is None
+            with tempfile.TemporaryDirectory() as build_dir:
+                load_inline(
+                    name="symm_mem_late_backend",
+                    cpp_sources={backend_src!r},
+                    build_directory=build_dir,
+                    is_python_module=False,
+                    no_implicit_headers=True,
+                )
+            assert symm_mem.get_backend("cuda") == "TEST_LATE"
+
+            # Nothing is allocated yet, so another backend can still be set.
+            symm_mem.set_backend("CUDA")
+            t = symm_mem.empty(16, device="cuda:0")
+            assert symm_mem.is_symm_mem_tensor(t)
+            assert symm_mem.get_backend("cuda") == "CUDA"
+            """,
+            "TEST_LATE",
+            timeout=600,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @requires_cuda
+    def test_backend_loader(self) -> None:
+        # A backend outside libtorch can be named before it is loaded: its
+        # loader runs at the first lookup, and again after a failure.
+        result = self._run_script(
+            """
+            import torch
+            import torch.distributed._symmetric_memory as symm_mem
+            from torch._C._distributed_c10d import _SymmetricMemory
+
+            calls = []
+
+            def failing_loader():
+                calls.append("failing")
+                raise ImportError("loader ran")
+
+            _SymmetricMemory._register_backend_loader("LAZY_BACKEND", failing_loader)
+            assert calls == [], calls
+            for _ in range(2):
+                try:
+                    symm_mem.get_backend("cuda")
+                except ImportError as e:
+                    assert "loader ran" in str(e), e
+                else:
+                    raise AssertionError("the loader did not run")
+            assert calls == ["failing", "failing"], calls
+
+            # set_backend() runs a loader too, once it has succeeded. One that
+            # registers nothing leaves the usual error.
+            _SymmetricMemory._register_backend_loader(
+                "NOOP_BACKEND", lambda: calls.append("noop")
+            )
+            for _ in range(2):
+                try:
+                    symm_mem.set_backend("NOOP_BACKEND")
+                except RuntimeError as e:
+                    assert "does not find allocation backend" in str(e), e
+                else:
+                    raise AssertionError("selected an unregistered backend")
+            assert calls.count("noop") == 1, calls
+
+            # A loader owns its name: it runs even if a backend of that name
+            # is already registered.
+            _SymmetricMemory._register_backend_loader(
+                "CUDA", lambda: calls.append("cuda")
+            )
+            symm_mem.set_backend("CUDA")
+            symm_mem.set_backend("CUDA")
+            assert symm_mem.get_backend("cuda") == "CUDA"
+            assert calls.count("cuda") == 1, calls
+            """,
+            "LAZY_BACKEND",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @requires_cuda
+    def test_backend_loader_runs_before_mem_pool(self) -> None:
+        # The pool's first allocation holds the caching allocator's lock, so
+        # get_mem_pool() runs the TORCH_SYMMMEM loader before any allocation.
+        result = self._run_script(
+            """
+            import torch
+            import torch.distributed._symmetric_memory as symm_mem
+            from torch._C._distributed_c10d import _SymmetricMemory
+
+            calls = []
+            _SymmetricMemory._register_backend_loader(
+                "POOL_BACKEND", lambda: calls.append("pool")
+            )
+            symm_mem.get_mem_pool("cuda:0")
+            assert calls == ["pool"], calls
+            """,
+            "POOL_BACKEND",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class SymmMemSingleProcTest(TestCase):
